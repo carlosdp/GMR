@@ -82,6 +82,13 @@ if __name__ == "__main__":
         help="Limit the rate of the retargeted robot motion to keep the same as the human motion.",
     )
 
+    parser.add_argument(
+        "--headless",
+        default=False,
+        action="store_true",
+        help="Run the retargeting in headless mode.",
+    )
+
     args = parser.parse_args()
 
     SMPLX_FOLDER = HERE / ".." / "assets" / "body_models"
@@ -104,13 +111,14 @@ if __name__ == "__main__":
         tgt_robot=args.robot,
     )
 
-    robot_motion_viewer = RobotMotionViewer(
-        robot_type=args.robot,
-        motion_fps=aligned_fps,
-        transparent_robot=0,
-        record_video=args.record_video,
-        video_path=f"videos/{args.robot}_{args.smplx_file.split('/')[-1].split('.')[0]}.mp4",
-    )
+    if not args.headless:
+        robot_motion_viewer = RobotMotionViewer(
+            robot_type=args.robot,
+            motion_fps=aligned_fps,
+            transparent_robot=0,
+            record_video=args.record_video,
+            video_path=f"videos/{args.robot}_{args.smplx_file.split('/')[-1].split('.')[0]}.mp4",
+        )
 
     curr_frame = 0
     # FPS measurement variables
@@ -151,16 +159,17 @@ if __name__ == "__main__":
         qpos = retarget.retarget(smplx_data)
 
         # visualize
-        robot_motion_viewer.step(
-            root_pos=qpos[:3],
-            root_rot=qpos[3:7],
-            dof_pos=qpos[7:],
-            human_motion_data=retarget.scaled_human_data,
-            # human_motion_data=smplx_data,
-            human_pos_offset=np.array([0.0, 0.0, 0.0]),
-            show_human_body_name=False,
-            rate_limit=args.rate_limit,
-        )
+        if not args.headless:
+            robot_motion_viewer.step(
+                root_pos=qpos[:3],
+                root_rot=qpos[3:7],
+                dof_pos=qpos[7:],
+                human_motion_data=retarget.scaled_human_data,
+                # human_motion_data=smplx_data,
+                human_pos_offset=np.array([0.0, 0.0, 0.0]),
+                show_human_body_name=False,
+                rate_limit=args.rate_limit,
+            )
         if args.save_path is not None:
             qpos_list.append(qpos)
 
@@ -170,6 +179,8 @@ if __name__ == "__main__":
         # Extract raw arrays from qpos_list
         root_pos = np.array([qpos[:3] for qpos in qpos_list], dtype=np.float32)
         root_rot_wxyz = np.array([qpos[3:7] for qpos in qpos_list], dtype=np.float32)
+        # Convert to xyzw for FK (KinematicsModel expects xyzw)
+        root_rot_xyzw = root_rot_wxyz[:, [1, 2, 3, 0]]
         dof_pos = np.array([qpos[7:] for qpos in qpos_list], dtype=np.float32)
 
         # Bake ground alignment: shift root z so the lowest body point is on z=0
@@ -178,17 +189,32 @@ if __name__ == "__main__":
             kinematics_model = KinematicsModel(retarget.xml_file, device=device)
             body_pos, _ = kinematics_model.forward_kinematics(
                 torch.from_numpy(root_pos).to(device=device, dtype=torch.float),
-                torch.from_numpy(root_rot_wxyz).to(device=device, dtype=torch.float),
+                torch.from_numpy(root_rot_xyzw).to(device=device, dtype=torch.float),
                 torch.from_numpy(dof_pos).to(device=device, dtype=torch.float),
             )
-            lowest_height = torch.min(body_pos[..., 2]).item()
-            ground_offset = 0.0
-            root_pos[:, 2] = root_pos[:, 2] - lowest_height + ground_offset
+            # Prefer foot/toe/ankle links for ground reference; fallback to all bodies
+            body_names = kinematics_model.body_names
+            foot_indices = [
+                i
+                for i, n in enumerate(body_names)
+                if (
+                    ("foot" in n.lower())
+                    or ("toe" in n.lower())
+                    or ("ankle" in n.lower())
+                )
+            ]
+            if len(foot_indices) > 0:
+                z_vals = body_pos[:, foot_indices, 2]
+            else:
+                z_vals = body_pos[..., 2]
+            lowest_per_frame = torch.min(z_vals, dim=1).values.detach().cpu().numpy()
+            ground_clearance = 0.01  # 1 cm clearance to avoid sinking meshes
+            root_pos[:, 2] = root_pos[:, 2] - lowest_per_frame + ground_clearance
         except Exception as e:
             print(f"Ground align failed (saving without): {e}")
 
         # Convert rotation to xyzw for portable on-disk format
-        root_rot = root_rot_wxyz[:, [1, 2, 3, 0]]
+        root_rot = root_rot_xyzw
 
         local_body_pos = None
         body_names = None
@@ -220,4 +246,5 @@ if __name__ == "__main__":
         )
         print(f"Saved NPZ to {args.save_path}")
 
-    robot_motion_viewer.close()
+    if not args.headless:
+        robot_motion_viewer.close()

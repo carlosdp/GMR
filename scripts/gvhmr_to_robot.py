@@ -144,7 +144,6 @@ if __name__ == "__main__":
             qpos_list.append(qpos)
             
     if args.save_path is not None:
-        import pickle
         root_pos = np.array([qpos[:3] for qpos in qpos_list])
         # save from wxyz to xyzw
         root_rot = np.array([qpos[3:7][[1,2,3,0]] for qpos in qpos_list])
@@ -161,7 +160,7 @@ if __name__ == "__main__":
             "link_body_list": body_names,
         }
         with open(args.save_path, "wb") as f:
-            pickle.dump(motion_data, f)
+            np.savez_compressed(f, **motion_data)
         print(f"Saved to {args.save_path}")
             
       
